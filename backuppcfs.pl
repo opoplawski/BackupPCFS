@@ -20,6 +20,7 @@
 # Changelog:
 # - 2026 Mar 02: fix getxattr/listxattr error handling (ENOENT/ENODATA);
 #                synthesize system.posix_acl_access/default from gtar text ACLs
+#                and from rsync binary ACLs (user.rsync.%aacl / user.rsync.%dacl)
 # - 2017 Jun 17: updated for 4.x; added mtimes to backup directories;
 #                added support for getxattr and listxattr (Craig Barratt)
 # - 2009 Nov 10: default_permissions on by default
@@ -736,6 +737,70 @@ sub acl_text_to_binary {
   return $bin;
 }
 
+# Decode the rsync binary ACL format stored in user.rsync.%aacl / user.rsync.%dacl
+# and convert to the kernel posix_acl_xattr binary format.
+#
+# rsync stores ACLs as a 16-byte header + 8 bytes per named entry (all LE uint32).
+# See set_rsync_acl() / get_rsync_acl() in rsync-bpc's acls.c for the layout:
+#   [0]  user_obj  - owner-user perms (0-7), or NO_ENTRY (0x80) if stripped
+#   [4]  group_obj - owner-group perms (0-7), or NO_ENTRY if stripped
+#   [8]  mask_obj  - mask perms (0-7), or NO_ENTRY if absent/stripped
+#   [12] other_obj - other perms (0-7), or NO_ENTRY if stripped
+#   per named entry (8 bytes each):
+#     [+0] id     (uint32 LE) - uid or gid
+#     [+4] access (uint32 LE) - perms (bits 0-2) | NAME_IS_USER (bit 31) for users
+#
+# rsync strips user_obj and other_obj unconditionally, group_obj when it equals
+# the mode's group bits (or when the mask is absent), and mask_obj when it equals
+# the mode's group bits and named entries exist (rsync_acl_strip_perms in acls.c).
+# The $mode argument is used to reconstruct all NO_ENTRY values.
+sub acl_rsync_to_binary {
+  my ($buf, $mode) = @_;
+  my $len = length($buf);
+  return undef if $len < 16;
+  my $cnt = int(($len - 16) / 8);
+  return undef if $len != 16 + $cnt * 8;
+
+  my ($user_obj, $group_obj, $mask_obj, $other_obj) = unpack('V4', $buf);
+
+  # Reconstruct NO_ENTRY (0x80) values from file mode, exactly as rsync does
+  # in get_rsync_acl() in acls.c.
+  $user_obj  = ($mode >> 6) & 7  if $user_obj  == 0x80;
+  $group_obj = ($mode >> 3) & 7  if $group_obj == 0x80;
+  $other_obj = $mode & 7         if $other_obj == 0x80;
+
+  # Parse named user/group entries; NAME_IS_USER is bit 31 of the access field.
+  my (@named_users, @named_groups);
+  for my $i (0 .. $cnt - 1) {
+    my ($id, $access) = unpack('V2', substr($buf, 16 + $i * 8, 8));
+    if ($access & 0x80000000) {
+      push @named_users,  [$id, $access & 7];
+    } else {
+      push @named_groups, [$id, $access & 7];
+    }
+  }
+
+  # Assemble kernel-format entries in POSIX order:
+  #   USER_OBJ, USER..., GROUP_OBJ, GROUP..., MASK (if needed), OTHER
+  my @entries;
+  push @entries, [ACL_USER_OBJ,  $user_obj & 7,  ACL_UNDEFINED_ID];
+  push @entries, [ACL_USER,      $_->[1],          $_->[0]] for @named_users;
+  push @entries, [ACL_GROUP_OBJ, $group_obj & 7, ACL_UNDEFINED_ID];
+  push @entries, [ACL_GROUP,     $_->[1],          $_->[0]] for @named_groups;
+  # Include MASK when named entries exist or mask was explicitly stored.
+  # When mask_obj was stripped (NO_ENTRY) but named entries exist, rsync
+  # reconstructs it as group_obj (see pack_smb_acl in rsync-bpc's acls.c).
+  if ($cnt > 0 || $mask_obj != 0x80) {
+    my $mask = ($mask_obj != 0x80) ? ($mask_obj & 7) : ($group_obj & 7);
+    push @entries, [ACL_MASK, $mask, ACL_UNDEFINED_ID];
+  }
+  push @entries, [ACL_OTHER, $other_obj & 7, ACL_UNDEFINED_ID];
+
+  my $bin = pack('V', ACL_EA_VERSION);
+  $bin .= pack('vvV', @$_) for @entries;
+  return $bin;
+}
+
 # Return a hash of synthesized xattr name => binary value pairs for ACL xattrs
 # that BackupPC stores under non-standard names.
 #
@@ -743,11 +808,14 @@ sub acl_text_to_binary {
 #     -> synthesized as system.posix_acl_access / system.posix_acl_default
 #
 #   user.rsync.%aacl / user.rsync.%dacl (rsync xfer, rsync binary format)
-#     -> exposed as-is; decoding the rsync binary format is not yet implemented
+#     -> synthesized as system.posix_acl_access / system.posix_acl_default
+#     -> only used when gtar format did not already provide the same key
 sub get_synthesized_acl_xattrs {
   my ($a) = @_;
   my %synth;
   return %synth unless defined($a) && defined($a->{xattr});
+
+  # GNU tar format ACLs (POSIX text, tar xfer method)
   for my $pair (['user.gtar.%aacl', 'system.posix_acl_access'],
                 ['user.gtar.%dacl', 'system.posix_acl_default']) {
     my ($src, $dst) = @$pair;
@@ -756,6 +824,18 @@ sub get_synthesized_acl_xattrs {
       $synth{$dst} = $bin if defined $bin;
     }
   }
+
+  # rsync format ACLs (binary, rsync xfer method)
+  my $mode = $a->{mode} // 0;
+  for my $pair (['user.rsync.%aacl', 'system.posix_acl_access'],
+                ['user.rsync.%dacl', 'system.posix_acl_default']) {
+    my ($src, $dst) = @$pair;
+    if (exists $a->{xattr}{$src} && !exists $synth{$dst}) {
+      my $bin = acl_rsync_to_binary($a->{xattr}{$src}, $mode);
+      $synth{$dst} = $bin if defined $bin;
+    }
+  }
+
   return %synth;
 }
 
