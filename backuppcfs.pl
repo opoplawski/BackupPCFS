@@ -62,7 +62,7 @@ use POSIX qw/EROFS EOPNOTSUPP ENOENT EINVAL setsid strftime/;
 use Getopt::Long qw(:config permute bundling);
 require Carp;
 
-use lib "/usr/local/BackupPC/lib";
+use lib "/usr/share/BackupPC/lib";
 use BackupPC::Lib;
 use BackupPC::XS qw( :all );
 use BackupPC::DirOps;
