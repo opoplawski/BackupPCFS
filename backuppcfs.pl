@@ -18,6 +18,8 @@
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 # Changelog:
+# - 2026 Mar 03: ACL synthesis memoized; bpc_getxattr skips synthesis for non-ACL attrs;
+#                MAXCACHE default raised to 16384
 # - 2026 Mar 03: LRU counter: O(1) size tracking; cache_purge only on new entries
 # - 2026 Mar 02: fix getxattr/listxattr error handling (ENOENT/ENODATA);
 #                synthesize system.posix_acl_access/default from gtar text ACLs
@@ -102,7 +104,7 @@ my ($DEFGID)    = split(/ /,$(); # your gid
 my $DEFPERM     = 0755;          # u=rwx,g=rx,o=rx (for directories)
 my $CORLINKS    = 0;        # modify absolute symlinks to point to the archive root
 my $MOUNTPOINT  = undef;
-my $MAXCACHE    = 2048;
+my $MAXCACHE    = 16384;
 
 #my $CONF_REALINODES = 1;
 
@@ -685,6 +687,10 @@ sub bpc_fsync {
   return 0;
 }
 
+# Memoization cache for acl_text_to_binary and acl_rsync_to_binary.
+# Keyed on the raw source bytes; populated on first conversion of each unique value.
+my %acl_binary_cache;
+
 # Convert a POSIX ACL text string (GNU tar / SCHILY format) to the kernel
 # binary xattr format used by system.posix_acl_access and
 # system.posix_acl_default.  Returns undef if the text cannot be decoded.
@@ -702,6 +708,7 @@ sub bpc_fsync {
 #   For each ACE: 2-byte tag | 2-byte perms | 4-byte id (0xFFFFFFFF if none)
 sub acl_text_to_binary {
   my ($text) = @_;
+  return $acl_binary_cache{$text} if exists $acl_binary_cache{$text};
   my @entries;
   for my $line (split /\n/, $text) {
     $line =~ s/#.*$//;     # strip inline comments
@@ -739,7 +746,7 @@ sub acl_text_to_binary {
   # 4-byte little-endian version header + 8 bytes per entry (v=16-bit LE, V=32-bit LE)
   my $bin = pack('V', ACL_EA_VERSION);
   $bin .= pack('vvV', @$_) for @entries;
-  return $bin;
+  return $acl_binary_cache{$text} = $bin;
 }
 
 # Decode the rsync binary ACL format stored in user.rsync.%aacl / user.rsync.%dacl
@@ -761,6 +768,8 @@ sub acl_text_to_binary {
 # The $mode argument is used to reconstruct all NO_ENTRY values.
 sub acl_rsync_to_binary {
   my ($buf, $mode) = @_;
+  my $key = $buf . pack('V', $mode);
+  return $acl_binary_cache{$key} if exists $acl_binary_cache{$key};
   my $len = length($buf);
   return undef if $len < 16;
   my $cnt = int(($len - 16) / 8);
@@ -803,7 +812,7 @@ sub acl_rsync_to_binary {
 
   my $bin = pack('V', ACL_EA_VERSION);
   $bin .= pack('vvV', @$_) for @entries;
-  return $bin;
+  return $acl_binary_cache{$key} = $bin;
 }
 
 # Return a hash of synthesized xattr name => binary value pairs for ACL xattrs
@@ -861,6 +870,7 @@ sub bpc_getxattr {
   return -ENOENT() if (!defined $attr);         # path does not exist
   return -ENODATA() if (!defined $a || !defined($a->{xattr}));
   return $a->{xattr}{$param} if (exists($a->{xattr}{$param}));
+  return -ENODATA() unless $param =~ /^system\.posix_acl_/;
   my %synth = get_synthesized_acl_xattrs($a);
   return exists($synth{$param}) ? $synth{$param} : -ENODATA();
 }
