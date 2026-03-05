@@ -672,7 +672,7 @@ sub bpc_listxattr {
 sub bpc_getxattr {
   my ($path,$param) = @_;
   my ($sub,$attr, $a) = get_data($path);
-  return -ENOENT() if (!defined $a);
+  return 0 if (!defined $a);
   return 0 if ( !defined($a->{xattr}) );
   return $a->{xattr}{$param};
 }
