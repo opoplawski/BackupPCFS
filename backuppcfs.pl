@@ -18,6 +18,7 @@
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 # Changelog:
+# - 2026 Mar 03: LRU counter: O(1) size tracking; cache_purge only on new entries
 # - 2026 Mar 02: fix getxattr/listxattr error handling (ENOENT/ENODATA);
 #                synthesize system.posix_acl_access/default from gtar text ACLs
 #                and from rsync binary ACLs (user.rsync.%aacl / user.rsync.%dacl)
@@ -119,7 +120,7 @@ my $MAXCACHE    = 2048;
 
 # create a new lru data structure
 sub lru_create {
-  my $x=[undef,{},undef];
+  my $x=[undef,{},undef,0];  # [prev, hash, next, count]
   $x->[0]=$x;
   $x->[2]=$x;
   return $x;
@@ -137,6 +138,7 @@ sub lru_delete {
     $next->[0] = $prev;
     @{$n} = ();
     delete $x->{$data};
+    $lru->[3]--;
   }
 }
 
@@ -156,9 +158,11 @@ sub lru_access {
     $n->[0] = $last; # make the reused node know its new predecessor/successor
     $n->[2] = $lru;
   } else {
+    cache_purge() if $lru->[3] >= $MAXCACHE; # trim before adding a new entry
     $last = $lru->[0];
     $n = [$last,$data,$lru]; # create new node
     $x->{$data} = $n; # add it to the hashtable
+    $lru->[3]++;
   }
   $last->[2] = $n; # insert the entry itself
   $lru->[0] = $n;
@@ -186,7 +190,7 @@ sub lru_lru {
 # calculate the size of the lru
 sub lru_size {
   my ($lru) = @_;
-  return (0+(keys %{$lru->[1]}));
+  return $lru->[3];
 }
 
 #################################
@@ -239,16 +243,17 @@ sub cache_purge {
 # read data from cache (refreshing it if necessary)
 sub cache_read {
   my ($cache,$force) = @_;
-  cache_purge;
-  my $nt = time;
-  if (defined($cache->[2]) && (defined($force) || ($cache->[3] < $nt))) {
-    cache_evict($cache);
-    my @ret;
-    @ret = $cachefn{$cache->[0]}->($cache->[1]);
-    $cache->[4] = \@ret;
-    $cache->[3] = $nt+$cache->[2];
+  if (defined($cache->[2])) {
+    my $nt = time;
+    if (defined($force) || ($cache->[3] < $nt)) {
+      cache_evict($cache);
+      my @ret;
+      @ret = $cachefn{$cache->[0]}->($cache->[1]);
+      $cache->[4] = \@ret;
+      $cache->[3] = $nt+$cache->[2];
+    }
+    lru_access($cachelru,$cache);
   }
-  lru_access($cachelru,$cache) if (defined($cache->[2]));
   return (@{$cache->[4]});
 }
 
