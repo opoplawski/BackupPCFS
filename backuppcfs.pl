@@ -18,6 +18,8 @@
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 # Changelog:
+# - 2026 Mar 02: fix getxattr/listxattr error handling (ENOENT/ENODATA);
+#                synthesize system.posix_acl_access/default from gtar text ACLs
 # - 2017 Jun 17: updated for 4.x; added mtimes to backup directories;
 #                added support for getxattr and listxattr (Craig Barratt)
 # - 2009 Nov 10: default_permissions on by default
@@ -59,6 +61,22 @@ use strict;
 use Fuse;
 use Fcntl ':mode';
 use POSIX qw/EROFS EOPNOTSUPP ENOENT EINVAL setsid strftime/;
+
+# ENODATA (no data / attribute not found) is Linux-specific and not always
+# exported by POSIX.pm; fall back to the Linux numeric value (61).
+use constant ENODATA => eval { POSIX::ENODATA() } || 61;
+
+# Kernel POSIX ACL xattr constants (linux/posix_acl.h, linux/posix_acl_xattr.h)
+use constant {
+    ACL_EA_VERSION    => 0x0002,
+    ACL_USER_OBJ      => 0x0001,
+    ACL_USER          => 0x0002,
+    ACL_GROUP_OBJ     => 0x0004,
+    ACL_GROUP         => 0x0008,
+    ACL_MASK          => 0x0010,
+    ACL_OTHER         => 0x0020,
+    ACL_UNDEFINED_ID  => 0xFFFFFFFF,
+};
 use Getopt::Long qw(:config permute bundling);
 require Carp;
 
@@ -661,20 +679,105 @@ sub bpc_fsync {
   return 0;
 }
 
+# Convert a POSIX ACL text string (GNU tar / SCHILY format) to the kernel
+# binary xattr format used by system.posix_acl_access and
+# system.posix_acl_default.  Returns undef if the text cannot be decoded.
+#
+# The text format has one ACE per line: type:qualifier:perms
+#   user::rwx          -> ACL_USER_OBJ
+#   user:name:r-x      -> ACL_USER  (qualifier looked up via getpwnam)
+#   group::r-x         -> ACL_GROUP_OBJ
+#   group:name:rwx     -> ACL_GROUP (qualifier looked up via getgrnam)
+#   mask::r-x          -> ACL_MASK
+#   other::r-x         -> ACL_OTHER
+#
+# The kernel binary format (little-endian):
+#   4-byte header: ACL_EA_VERSION (0x0002)
+#   For each ACE: 2-byte tag | 2-byte perms | 4-byte id (0xFFFFFFFF if none)
+sub acl_text_to_binary {
+  my ($text) = @_;
+  my @entries;
+  for my $line (split /\n/, $text) {
+    $line =~ s/#.*$//;     # strip inline comments
+    $line =~ s/\s+$//;     # strip trailing whitespace
+    next if $line eq '';
+    my ($type, $qual, $perms) = split /:/, $line, 3;
+    next unless defined $perms;
+    my $perm = 0;
+    $perm |= 4 if index($perms, 'r') >= 0;
+    $perm |= 2 if index($perms, 'w') >= 0;
+    $perm |= 1 if index($perms, 'x') >= 0;
+    my ($tag, $id);
+    if ($type eq 'user' && $qual eq '') {
+      $tag = ACL_USER_OBJ; $id = ACL_UNDEFINED_ID;
+    } elsif ($type eq 'user') {
+      $tag = ACL_USER;
+      my @pw = getpwnam($qual);
+      $id = @pw ? $pw[2] : ACL_UNDEFINED_ID;
+    } elsif ($type eq 'group' && $qual eq '') {
+      $tag = ACL_GROUP_OBJ; $id = ACL_UNDEFINED_ID;
+    } elsif ($type eq 'group') {
+      $tag = ACL_GROUP;
+      my @gr = getgrnam($qual);
+      $id = @gr ? $gr[2] : ACL_UNDEFINED_ID;
+    } elsif ($type eq 'mask') {
+      $tag = ACL_MASK;  $id = ACL_UNDEFINED_ID;
+    } elsif ($type eq 'other') {
+      $tag = ACL_OTHER; $id = ACL_UNDEFINED_ID;
+    } else {
+      next;
+    }
+    push @entries, [$tag, $perm, $id];
+  }
+  return undef unless @entries;
+  # 4-byte little-endian version header + 8 bytes per entry (v=16-bit LE, V=32-bit LE)
+  my $bin = pack('V', ACL_EA_VERSION);
+  $bin .= pack('vvV', @$_) for @entries;
+  return $bin;
+}
+
+# Return a hash of synthesized xattr name => binary value pairs for ACL xattrs
+# that BackupPC stores under non-standard names.
+#
+#   user.gtar.%aacl / user.gtar.%dacl  (tar xfer, POSIX text format)
+#     -> synthesized as system.posix_acl_access / system.posix_acl_default
+#
+#   user.rsync.%aacl / user.rsync.%dacl (rsync xfer, rsync binary format)
+#     -> exposed as-is; decoding the rsync binary format is not yet implemented
+sub get_synthesized_acl_xattrs {
+  my ($a) = @_;
+  my %synth;
+  return %synth unless defined($a) && defined($a->{xattr});
+  for my $pair (['user.gtar.%aacl', 'system.posix_acl_access'],
+                ['user.gtar.%dacl', 'system.posix_acl_default']) {
+    my ($src, $dst) = @$pair;
+    if (exists $a->{xattr}{$src}) {
+      my $bin = acl_text_to_binary($a->{xattr}{$src});
+      $synth{$dst} = $bin if defined $bin;
+    }
+  }
+  return %synth;
+}
+
 sub bpc_listxattr {
   my ($path) = @_;
   my ($sub,$attr, $a) = get_data($path);
-  return -ENOENT() if (!defined $a);
-  return (0) if ( !defined($a->{xattr}) );
-  return (sort(keys(%{$a->{xattr}})), 0);
+  return -ENOENT() if (!defined $attr);         # path does not exist
+  return (0) if (!defined $a);                  # virtual node (root/host/archive dir)
+  return (0) if (!defined($a->{xattr}));        # no xattrs on this file
+  my %synth = get_synthesized_acl_xattrs($a);
+  my %all = (%{$a->{xattr}}, %synth);
+  return (sort(keys(%all)), 0);
 }
 
 sub bpc_getxattr {
   my ($path,$param) = @_;
   my ($sub,$attr, $a) = get_data($path);
-  return 0 if (!defined $a);
-  return 0 if ( !defined($a->{xattr}) );
-  return $a->{xattr}{$param};
+  return -ENOENT() if (!defined $attr);         # path does not exist
+  return -ENODATA() if (!defined $a || !defined($a->{xattr}));
+  return $a->{xattr}{$param} if (exists($a->{xattr}{$param}));
+  my %synth = get_synthesized_acl_xattrs($a);
+  return exists($synth{$param}) ? $synth{$param} : -ENODATA();
 }
 
 #################################
